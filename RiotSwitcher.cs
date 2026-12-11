@@ -23,7 +23,10 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Riot Account Switcher")]
 [assembly: AssemblyProduct("Riot Account Switcher")]
+[assembly: AssemblyDescription("Switch between Riot accounts from the system tray")]
 [assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyInformationalVersion("1.0.0")]
 
 namespace RiotSwitcher
 {
@@ -43,6 +46,7 @@ namespace RiotSwitcher
         public string ClientPath = "";   // empty = auto-detect
         public int DelaySeconds = 6;     // wait after the Riot Client window appears before typing
         public string LastUsed = "";
+        public bool SkipInstallPrompt;
     }
 
     static class Store
@@ -106,6 +110,7 @@ namespace RiotSwitcher
                     if (k == "ClientPath") s.ClientPath = v;
                     else if (k == "DelaySeconds" && int.TryParse(v, out n)) s.DelaySeconds = Math.Max(1, Math.Min(60, n));
                     else if (k == "LastUsed") s.LastUsed = v;
+                    else if (k == "SkipInstallPrompt") s.SkipInstallPrompt = v == "1";
                 }
             }
             catch { }
@@ -120,7 +125,8 @@ namespace RiotSwitcher
                 File.WriteAllLines(SettingsFile, new[] {
                     "ClientPath=" + s.ClientPath,
                     "DelaySeconds=" + s.DelaySeconds,
-                    "LastUsed=" + s.LastUsed });
+                    "LastUsed=" + s.LastUsed,
+                    "SkipInstallPrompt=" + (s.SkipInstallPrompt ? "1" : "0") });
             }
             catch { }
         }
@@ -137,11 +143,13 @@ namespace RiotSwitcher
                 return k != null && k.GetValue(Name) != null;
         }
 
-        public static void Set(bool on)
+        public static void Set(bool on) { Set(on, Application.ExecutablePath); }
+
+        public static void Set(bool on, string exePath)
         {
             using (var k = Registry.CurrentUser.CreateSubKey(Key))
             {
-                if (on) k.SetValue(Name, "\"" + Application.ExecutablePath + "\"");
+                if (on) k.SetValue(Name, "\"" + exePath + "\"");
                 else k.DeleteValue(Name, false);
             }
         }
@@ -1247,12 +1255,28 @@ namespace RiotSwitcher
             done.Click += (s, e) => Close();
             Controls.Add(done);
             CancelButton = done;
+
+            var uninstall = new PassLabel { Text = "Uninstall", AutoSize = true, Font = Theme.Small, ForeColor = Theme.Muted,
+                                            BackColor = Theme.Bg, Cursor = Cursors.Hand };
+            uninstall.Location = new Point(x, y + (done.Height - TextRenderer.MeasureText("Uninstall", Theme.Small).Height) / 2);
+            uninstall.MouseEnter += (s, e) => uninstall.ForeColor = Theme.Text;
+            uninstall.MouseLeave += (s, e) => uninstall.ForeColor = Theme.Muted;
+            uninstall.Click += (s, e) => Uninstall();
+            Controls.Add(uninstall);
             y += done.Height + pad;
 
             ClientSize = new Size(W + 2 * pad, y);
             RefreshList(-1);
             UpdateDetected();
             FormClosing += (s, e) => SaveSettings();
+        }
+
+        void Uninstall()
+        {
+            if (MessageBox.Show(this, "Remove Riot Account Switcher and your saved accounts from this PC?",
+                                "Uninstall", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            Installer.Uninstall();
+            Application.Exit();
         }
 
         void UpdateDetected()
@@ -1374,6 +1398,7 @@ namespace RiotSwitcher
             };
 
             tray = new NotifyIcon { Icon = Icons.App, Text = "Riot Account Switcher", ContextMenuStrip = menu, Visible = true };
+            Application.ApplicationExit += (s, e) => { tray.Visible = false; tray.Dispose(); };
             tray.MouseUp += (s, e) =>
             {
                 if (e.Button != MouseButtons.Left) return;
@@ -1498,6 +1523,124 @@ namespace RiotSwitcher
 
     // ------------------------------------------------------------------ entry point
 
+    // ------------------------------------------------------------------ install / uninstall
+
+    static class Installer
+    {
+        public static string Dir
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Riot Account Switcher"); }
+        }
+        public static string InstalledExe { get { return Path.Combine(Dir, "RiotAccountSwitcher.exe"); } }
+        static string Shortcut
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Riot Account Switcher.lnk"); }
+        }
+        static string DataDir
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RiotSwitcher"); }
+        }
+
+        public static bool IsInstalledCopy()
+        {
+            return string.Equals(Path.GetFullPath(Application.ExecutablePath), Path.GetFullPath(InstalledExe),
+                                 StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Per-user install: no admin rights needed.
+        public static void Install(bool startWithWindows)
+        {
+            Directory.CreateDirectory(Dir);
+            File.Copy(Application.ExecutablePath, InstalledExe, true);
+            CreateShortcut(Shortcut, InstalledExe);
+            Startup.Set(startWithWindows, InstalledExe);
+        }
+
+        public static void Uninstall()
+        {
+            try { Startup.Set(false); } catch { }
+            try { if (File.Exists(Shortcut)) File.Delete(Shortcut); } catch { }
+            try { if (Directory.Exists(DataDir)) Directory.Delete(DataDir, true); } catch { }
+            if (Directory.Exists(Dir))
+            {
+                // The running exe can't delete itself, so remove the folder a moment after we exit.
+                Process.Start(new ProcessStartInfo("cmd.exe",
+                    "/c ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"" + Dir + "\"")
+                    { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden });
+            }
+        }
+
+        static void CreateShortcut(string path, string target)
+        {
+            Type t = Type.GetTypeFromProgID("WScript.Shell");
+            object shell = Activator.CreateInstance(t);
+            try
+            {
+                object lnk = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
+                Type lt = lnk.GetType();
+                lt.InvokeMember("TargetPath", BindingFlags.SetProperty, null, lnk, new object[] { target });
+                lt.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, lnk, new object[] { Path.GetDirectoryName(target) });
+                lt.InvokeMember("Description", BindingFlags.SetProperty, null, lnk, new object[] { "Switch between Riot accounts" });
+                lt.InvokeMember("Save", BindingFlags.InvokeMethod, null, lnk, null);
+                Marshal.FinalReleaseComObject(lnk);
+            }
+            finally { Marshal.FinalReleaseComObject(shell); }
+        }
+    }
+
+    class InstallForm : ThemedForm
+    {
+        readonly Toggle startup;
+        public bool StartWithWindows { get { return startup.Checked; } }
+
+        public InstallForm() : base("Install Riot Account Switcher", false)
+        {
+            ShowInTaskbar = true;
+            int pad = Ui.S(28), W = Ui.S(400), x = pad, y = pad + Ui.S(6);
+
+            var logo = new PictureBox { Image = Icons.Draw(Ui.S(64)), Size = new Size(Ui.S(64), Ui.S(64)), BackColor = Theme.Bg };
+            logo.Location = new Point(x + (W - logo.Width) / 2, y);
+            Controls.Add(logo);
+            y += logo.Height + Ui.S(16);
+
+            Label title = Ui.AddLabel(this, "Riot Account Switcher", Theme.Title, Theme.Text, Point.Empty);
+            title.Location = new Point(x + (W - title.PreferredWidth) / 2, y);
+            y += title.PreferredHeight + Ui.S(4);
+            Label sub = Ui.AddLabel(this, "Switch between your Riot accounts with one click.", Theme.Body, Theme.Muted, Point.Empty);
+            sub.Location = new Point(x + (W - sub.PreferredWidth) / 2, y);
+            y += sub.PreferredHeight + Ui.S(22);
+
+            var card = new Card { Location = new Point(x, y), Width = W };
+            int cx = Ui.S(18), cw = W - 2 * cx, cy = Ui.S(16);
+            Ui.AddLabel(card, "Install for your Windows user", Theme.BodyBold, Theme.Text, new Point(cx, cy));
+            Ui.AddLabel(card, "No admin rights needed. Adds it to the Start menu.", Theme.Small, Theme.Muted, new Point(cx, cy + Ui.S(22)));
+            cy += Ui.S(42) + Ui.S(16);
+            card.Dividers.Add(cy);
+            cy += Ui.S(16);
+            startup = new Toggle { Checked = true };
+            startup.Location = new Point(cx + cw - startup.Width, cy + Ui.S(9));
+            card.Controls.Add(startup);
+            Ui.AddLabel(card, "Start with Windows", Theme.BodyBold, Theme.Text, new Point(cx, cy));
+            Ui.AddLabel(card, "Keeps the switcher in your tray, ready to use.", Theme.Small, Theme.Muted, new Point(cx, cy + Ui.S(22)));
+            cy += Ui.S(42) + Ui.S(16);
+            card.Height = cy;
+            Controls.Add(card);
+            y += card.Height + Ui.S(24);
+
+            var install = new FlatButton("Install", true).Fit(Ui.S(120));
+            var justRun = new FlatButton("Just run it", false).Fit(Ui.S(120));
+            install.Location = new Point(x + W - install.Width, y);
+            justRun.Location = new Point(install.Left - Ui.S(8) - justRun.Width, y);
+            install.DialogResult = DialogResult.OK;
+            justRun.DialogResult = DialogResult.Ignore;
+            Controls.Add(install); Controls.Add(justRun);
+            AcceptButton = install;
+            y += install.Height + pad;
+
+            ClientSize = new Size(W + 2 * pad, y);
+        }
+    }
+
     static class Program
     {
         [STAThread]
@@ -1514,17 +1657,52 @@ namespace RiotSwitcher
             if (args.Length == 2 && args[0] == "--render-ui") { Preview.Render(args[1]); return; }
 
             bool first;
-            using (var mutex = new Mutex(true, @"Local\RiotAccountSwitcher.SingleInstance", out first))
+            var mutex = new Mutex(true, @"Local\RiotAccountSwitcher.SingleInstance", out first);
+            if (!first)
             {
-                if (!first)
-                {
-                    MessageBox.Show("Riot Account Switcher is already running. Look for its icon by the clock.",
-                                    "Riot Account Switcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return;
-                }
-                Application.Run(new TrayApp(args.Contains("--show")));
-                GC.KeepAlive(mutex);
+                MessageBox.Show("Riot Account Switcher is already running. Look for its icon by the clock.\n\n" +
+                                "To install a new version, right-click the icon, choose Exit, then open the new file again.",
+                                "Riot Account Switcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
             }
+
+            // Quiet install/uninstall from the command line.
+            if (args.Contains("--install")) { Installer.Install(!args.Contains("--no-startup")); return; }
+            if (args.Contains("--uninstall")) { Installer.Uninstall(); return; }
+
+            // First launch from a download: offer to install to a fixed place with a Start menu entry.
+            Settings settings = Store.LoadSettings();
+            if (!Installer.IsInstalledCopy() && !settings.SkipInstallPrompt)
+            {
+                using (var f = new InstallForm())
+                {
+                    DialogResult r = f.ShowDialog();
+                    if (r == DialogResult.OK)
+                    {
+                        try
+                        {
+                            Installer.Install(f.StartWithWindows);
+                            mutex.Dispose();   // let the installed copy take over
+                            Process.Start(new ProcessStartInfo(Installer.InstalledExe, "--show") { UseShellExecute = true });
+                            return;
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show("Couldn't install (" + ex.Message + "). Running from here instead.",
+                                            "Riot Account Switcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
+                    else if (r == DialogResult.Ignore)
+                    {
+                        settings.SkipInstallPrompt = true;
+                        Store.SaveSettings(settings);
+                    }
+                    else return;   // closed with X
+                }
+            }
+
+            Application.Run(new TrayApp(args.Contains("--show")));
+            GC.KeepAlive(mutex);
         }
     }
 
@@ -1545,6 +1723,7 @@ namespace RiotSwitcher
             Shot(new ManageForm(sample, settings), Path.Combine(dir, "manage.png"));
             Shot(new ManageForm(new List<Account>(), settings), Path.Combine(dir, "manage-empty.png"));
             Shot(new AccountDialog(sample[1]), Path.Combine(dir, "account.png"));
+            Shot(new InstallForm(), Path.Combine(dir, "install.png"));
 
             var menu = TrayApp.CreateMenu();
             TrayApp.FillMenu(menu, sample, "Main", false, a => { }, () => { }, () => { });
