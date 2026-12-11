@@ -1,0 +1,4 @@
+# Build output (run build.cmd to recreate)
+*.exe
+*.ico
+*.tmp
